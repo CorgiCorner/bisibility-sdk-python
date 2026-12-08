@@ -38,6 +38,7 @@ from .public_ids import (
     PersonalAccessTokenId,
     ProjectId,
     RankCheckRunId,
+    RankScheduleId,
     SavedKeywordId,
     SignalId,
     TagId,
@@ -50,6 +51,7 @@ from .public_ids import (
 )
 from .rank_history_report import RankHistoryReportResponse as RankHistoryReportResponse
 from .saved_views import SavedViewDefinition
+from .schedules import Schedule, ScheduleKindFilter, ScheduleReviewSubmission, ScheduleStateFilter
 
 JsonObject: TypeAlias = dict[str, Any]
 Device: TypeAlias = Literal["desktop", "mobile"]
@@ -71,6 +73,7 @@ KeywordBulkOperation: TypeAlias = Literal[
     "delete",
     "remove_tags",
     "set_frequency",
+    "set_schedule",
     "set_target_url",
 ]
 KeywordBulkStatus: TypeAlias = Literal["deleted", "not_found", "updated"]
@@ -235,6 +238,8 @@ CursorV3: TypeAlias = Annotated[str, AfterValidator(_validate_cursor_v3)]
 
 
 class ProblemDetails(BisibilityModel):
+    code: str | None = None
+    details: Any | None = None
     detail: str | None = None
     docs_url: str | None = None
     instance: str | None = None
@@ -251,6 +256,9 @@ class ListMeta(BisibilityModel):
 class ListResponse(BisibilityModel, Generic[T]):
     data: list[T]
     meta: ListMeta
+
+
+SchedulePage: TypeAlias = ListResponse[Schedule]
 
 
 class DataResponse(BisibilityModel, Generic[T]):
@@ -445,6 +453,9 @@ class KeywordSchedule(BisibilityModel):
     jitter_minutes: int
     last_checked_at: str | None
     next_check_at: str | None
+    schedule_id: RankScheduleId | None = None
+    schedule_state: str | None = None
+    source: str | None = Field(default=None, deprecated="Use schedule_id and schedule_state.")
     timezone: str
 
 
@@ -907,6 +918,7 @@ class CreateKeywordInput(BisibilityModel):
     city: str | None = None
     country: str | None = None
     device: Device | None = None
+    frequency: RankCheckFrequency | None = Field(default=None, deprecated="Use schedule_id.")
     intent: str | None = None
     keyword: str
     location: str | None = None
@@ -917,7 +929,9 @@ class CreateKeywordInput(BisibilityModel):
             "language pair."
         ),
     )
-    schedule: KeywordScheduleInput | None = None
+    review: ScheduleReviewSubmission | None = None
+    schedule: KeywordScheduleInput | None = Field(default=None, deprecated="Use schedule_id.")
+    schedule_id: RankScheduleId | None = None
     tags: list[str] | None = None
     target_url: str | None = None
     topic: str | None = None
@@ -928,6 +942,8 @@ CreateKeywordItem: TypeAlias = str | CreateKeywordInput | Mapping[str, Any]
 
 class CreateKeywordsBatch(BisibilityModel):
     keywords: list[CreateKeywordItem]
+    review: ScheduleReviewSubmission | None = None
+    schedule_id: RankScheduleId | None = None
 
 
 CreateKeywordsInput: TypeAlias = (
@@ -955,7 +971,7 @@ class UpdateKeywordInput(BisibilityModel):
     city: str | None = None
     country: str | None = None
     device: Device | None = None
-    frequency: RankCheckFrequency | None = None
+    frequency: RankCheckFrequency | None = Field(default=None, deprecated="Use schedule_id.")
     intent: str | None = None
     keyword: str | None = None
     location: str | None = None
@@ -966,7 +982,9 @@ class UpdateKeywordInput(BisibilityModel):
             "language pair."
         ),
     )
-    schedule: KeywordScheduleInput | None = None
+    review: ScheduleReviewSubmission | None = None
+    schedule: KeywordScheduleInput | None = Field(default=None, deprecated="Use schedule_id.")
+    schedule_id: RankScheduleId | None = None
     tags: list[str] | None = None
     target_url: str | None = None
     topic: str | None = None
@@ -974,11 +992,21 @@ class UpdateKeywordInput(BisibilityModel):
 
 class KeywordBulkInput(BisibilityModel):
     keyword_ids: list[KeywordId]
-    operation: KeywordBulkOperation
-    frequency: RankCheckFrequency | None = None
-    schedule: KeywordScheduleInput | None = None
+    operation: KeywordBulkOperation = Field(
+        description="The set_frequency operation is deprecated. Use set_schedule."
+    )
+    frequency: RankCheckFrequency | None = Field(default=None, deprecated="Use schedule_id.")
+    review: ScheduleReviewSubmission | None = None
+    schedule: KeywordScheduleInput | None = Field(default=None, deprecated="Use schedule_id.")
+    schedule_id: RankScheduleId | None = None
     tags: list[str] | None = None
     target_url: str | None = None
+
+    @model_validator(mode="after")
+    def _require_schedule_selection(self) -> KeywordBulkInput:
+        if self.operation == "set_schedule" and "schedule_id" not in self.model_fields_set:
+            raise ValueError("set_schedule requires schedule_id. Pass None for Manual.")
+        return self
 
 
 class KeywordBulkItemResult(BisibilityModel):
@@ -987,7 +1015,7 @@ class KeywordBulkItemResult(BisibilityModel):
 
 
 class KeywordBulkResponse(BisibilityModel):
-    operation: KeywordBulkOperation
+    operation: str
     results: list[KeywordBulkItemResult]
 
 
@@ -2185,6 +2213,11 @@ class OpenApiDocument(BisibilityModel):
 class PaginationOptions(BisibilityModel):
     cursor: CursorV3 | None = None
     limit: int | None = None
+
+
+class ListSchedulesOptions(PaginationOptions):
+    kind: ScheduleKindFilter | None = None
+    state: ScheduleStateFilter | None = None
 
 
 class SearchLocationsOptions(BisibilityModel):

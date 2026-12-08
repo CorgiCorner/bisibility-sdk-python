@@ -17,12 +17,12 @@ from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from json import JSONDecodeError
-from typing import Any, Literal, TypeAlias, TypeVar, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypeVar, cast, get_args
 from urllib.parse import quote, urlencode, urlsplit
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BaseModel, TypeAdapter, ValidationError
 
 from .ai_catalog import AIResearchCatalog
 from .analytics_consent import AccountAnalyticsConsent, UpdateAnalyticsConsentInput
@@ -49,7 +49,10 @@ from .errors import (
     BisibilityConfigurationError,
     BisibilityNetworkError,
     BisibilityResponseError,
+    BisibilityScheduleConflictError,
+    BisibilityScheduleReviewRequiredError,
     BisibilityTimeoutError,
+    ScheduleConflictCode,
 )
 from .local_monitor_models_0 import (
     LocalMonitorPointHistoryResponse,
@@ -61,6 +64,17 @@ from .local_monitor_options import (
     LocalMonitorExportOptions,
     LocalMonitorHistoryOptions,
     LocalMonitorReadOptions,
+)
+from .model_playground import (
+    _RUN_UUID_PATTERN,
+    ModelPlaygroundAdmission,
+    ModelPlaygroundCatalog,
+    ModelPlaygroundCatalogQuery,
+    ModelPlaygroundCreateInput,
+    ModelPlaygroundEstimate,
+    ModelPlaygroundPreview,
+    ModelPlaygroundPreviewInput,
+    ModelPlaygroundRun,
 )
 from .models import (
     AddCompetitorInput,
@@ -129,6 +143,7 @@ from .models import (
     ListRankChecksOptions,
     ListRankedKeywordSuggestionsOptions,
     ListResponse,
+    ListSchedulesOptions,
     ListSearchPerformanceQueryStatsOptions,
     ListSignalsOptions,
     ListTrafficSnapshotsOptions,
@@ -183,6 +198,7 @@ from .models import (
     SavedKeywordDeleteResult,
     SavedView,
     SavedViewDeleteResult,
+    SchedulePage,
     SearchLocationsOptions,
     SearchPerformanceQueryStatsResponse,
     Signal,
@@ -247,12 +263,20 @@ from .prompt_tracker import (
     PromptTrackerTrendOptions,
     PromptTrackerTrends,
 )
-from .public_ids import PublicIdPrefix, require_public_id
+from .public_ids import PublicIdPrefix, ScheduleId, require_public_id
 from .rank_check_runs import (
     ListRankCheckRunsOptions,
     RankCheckRunRead,
     _run_list_response_adapter,
     _run_response_adapter,
+)
+from .schedules import (
+    CreateScheduleInput,
+    PreviewScheduleInput,
+    Schedule,
+    ScheduleChangePreview,
+    SetKeywordScheduleInput,
+    UpdateScheduleInput,
 )
 from .search_index import (
     SearchIndexInspectionInput,
@@ -277,7 +301,7 @@ _MISSING = object()
 try:
     SDK_VERSION = version("bisibility")
 except PackageNotFoundError:  # pragma: no cover - source tree without installed metadata
-    SDK_VERSION = "0.20.0"
+    SDK_VERSION = "0.21.0"
 CLIENT_ID = f"bisibility-sdk-python/{SDK_VERSION}"
 AUTH_TOKEN_PREFIXES = ("bsb_key_live_", "bsb_key_test_", "bsb_pat_live_", "mig_")
 
@@ -308,6 +332,23 @@ ResponseModel: TypeAlias = "type[T] | TypeAdapter[T]"
 _KEYWORD_RESEARCH_RESPONSE: TypeAdapter[KeywordResearchResponse] = TypeAdapter(
     KeywordResearchResponse
 )
+
+
+_SCHEDULE_ID: TypeAdapter[ScheduleId] = TypeAdapter(ScheduleId)
+_SCHEDULE_CREATE: TypeAdapter[CreateScheduleInput] = TypeAdapter(CreateScheduleInput)
+_SCHEDULE_UPDATE: TypeAdapter[UpdateScheduleInput] = TypeAdapter(UpdateScheduleInput)
+_SCHEDULE_PREVIEW: TypeAdapter[PreviewScheduleInput] = TypeAdapter(PreviewScheduleInput)
+
+
+def _model_playground_run_adapter(
+    project_id: str, run_id: str
+) -> TypeAdapter[DataResponse[ModelPlaygroundRun]]:
+    def match_scope(response: DataResponse[ModelPlaygroundRun]) -> DataResponse[ModelPlaygroundRun]:
+        if response.data.project_id != project_id or response.data.run_id != run_id.lower():
+            raise ValueError("Model Playground run response does not match the requested scope.")
+        return response
+
+    return TypeAdapter(Annotated[DataResponse[ModelPlaygroundRun], AfterValidator(match_scope)])
 
 
 def _is_absolute_url(value: str) -> bool:
@@ -480,7 +521,7 @@ def _problem_from_json(value: Any) -> ProblemDetails | None:
     ):
         return None
     normalized = dict(value)
-    for name in ("type", "title", "detail", "instance", "docs_url"):
+    for name in ("type", "title", "detail", "instance", "docs_url", "code"):
         if name in normalized and not isinstance(normalized[name], str):
             normalized.pop(name)
     if "status" in normalized and (
@@ -491,6 +532,23 @@ def _problem_from_json(value: Any) -> ProblemDetails | None:
         return ProblemDetails.model_validate(normalized)
     except ValidationError:
         return None
+
+
+def _response_problem(response: httpx.Response) -> ProblemDetails | None:
+    if not response.content or "json" not in response.headers.get("Content-Type", ""):
+        return None
+    try:
+        return _problem_from_json(response.json())
+    except JSONDecodeError:
+        return None
+
+
+def _is_nonretryable_503(response: httpx.Response) -> bool:
+    if response.status_code != 503:
+        return False
+    problem = _response_problem(response)
+    details = problem.details if problem is not None else None
+    return isinstance(details, Mapping) and details.get("retryable") is False
 
 
 def _sleep(seconds: float) -> None:
@@ -575,6 +633,8 @@ class BisibilityClient:
         self._default_headers = dict(headers or {})
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=timeout, transport=transport)
+        self.schedules = _SchedulesResource(self)
+        self.model_playground = _ModelPlaygroundResource(self)
 
     def close(self) -> None:
         if self._owns_client:
@@ -983,6 +1043,7 @@ class BisibilityClient:
         input: Mapping[str, Any] | None = None,
         request_options: RequestOptionsLike = None,
     ) -> ListResponse[PromptTrackerSchedule]:
+        """Deprecated: use ``schedules.list`` with ``kind="ai"``."""
         return self._request(
             "GET",
             f"/projects/{_encoded_path_segment(project_id, 'prj')}/prompt-tracker/schedules",
@@ -997,6 +1058,7 @@ class BisibilityClient:
         input: PromptTrackerScheduleInput | Mapping[str, Any],
         request_options: RequestOptionsLike = None,
     ) -> DataResponse[PromptTrackerSchedule]:
+        """Deprecated: use ``schedules.create`` with ``kind="ai"``."""
         return self._request(
             "POST",
             f"/projects/{_encoded_path_segment(project_id, 'prj')}/prompt-tracker/schedules",
@@ -1012,6 +1074,7 @@ class BisibilityClient:
         input: PromptTrackerSchedulePatch | PromptTrackerScheduleInput | Mapping[str, Any],
         request_options: RequestOptionsLike = None,
     ) -> DataResponse[PromptTrackerSchedule]:
+        """Deprecated: use ``schedules.update`` with an AI schedule ID."""
         if isinstance(input, PromptTrackerScheduleInput):
             # Normalize legacy callers who pass the full create input: the API
             # treats the PATCH as a partial, so promote to the patch model
@@ -1033,6 +1096,7 @@ class BisibilityClient:
     def archive_prompt_tracker_schedule(
         self, project_id: str, id: str, request_options: RequestOptionsLike = None
     ) -> DataResponse[PromptTrackerSchedule]:
+        """Deprecated: use ``schedules.update`` with ``state="archived"``."""
         return self._request(
             "DELETE",
             (
@@ -2099,13 +2163,33 @@ class BisibilityClient:
         input: KeywordBulkInput | Mapping[str, Any],
         request_options: RequestOptionsLike = None,
     ) -> KeywordBulkResponse:
-        body = _dump_body(input, KeywordBulkInput)
+        """Update keywords in bulk.
+
+        Deprecated: use set_keyword_schedule instead of the set_frequency operation.
+        """
+        parsed = (
+            input if isinstance(input, KeywordBulkInput) else KeywordBulkInput.model_validate(input)
+        )
+        body = _dump_body(parsed, KeywordBulkInput)
+        if parsed.operation == "set_schedule":
+            body["schedule_id"] = parsed.schedule_id
         return self._request(
             "POST",
             "/keywords/bulk",
             body=body,
             response_model=KeywordBulkResponse,
             request_options=request_options,
+        )
+
+    def set_keyword_schedule(
+        self,
+        input: SetKeywordScheduleInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> KeywordBulkResponse:
+        """Assign keywords to a rank schedule. Pass schedule_id=None for Manual."""
+        body = _dump_body(input, SetKeywordScheduleInput, exclude_none=False)
+        return self.bulk_update_keywords(
+            {**body, "operation": "set_schedule"}, request_options=request_options
         )
 
     def list_rank_checks(
@@ -3798,6 +3882,7 @@ class BisibilityClient:
         request_options: RequestOptionsLike = None,
         response_model: ResponseModel[T] | None = None,
         suppress_idempotency_key: bool = False,
+        unsafe_to_retry: bool = False,
     ) -> T:
         options = _coerce_request_options(request_options)
         url = self._build_url(path, query)
@@ -3843,6 +3928,8 @@ class BisibilityClient:
             request_kwargs,
             accepted_status_codes=accepted_status_codes,
             paid=paid,
+            suppress_idempotency_key=suppress_idempotency_key,
+            unsafe_to_retry=unsafe_to_retry,
         )
 
         if (
@@ -3863,15 +3950,27 @@ class BisibilityClient:
         *,
         accepted_status_codes: frozenset[int] = frozenset(),
         paid: bool = False,
+        suppress_idempotency_key: bool = False,
+        unsafe_to_retry: bool = False,
     ) -> httpx.Response:
         headers: Mapping[str, str] = request_kwargs.get("headers") or {}
-        retryable = method.upper() in IDEMPOTENT_METHODS or any(
-            name.lower() == IDEMPOTENCY_KEY_HEADER.lower() for name in headers
+        retryable = not unsafe_to_retry and (
+            method.upper() in IDEMPOTENT_METHODS
+            or any(name.lower() == IDEMPOTENCY_KEY_HEADER.lower() for name in headers)
         )
         for attempt in range(self.max_retries + 1):
             retries_left = retryable and attempt < self.max_retries
             try:
-                response = self._client.request(method, url, **request_kwargs)
+                if suppress_idempotency_key and IDEMPOTENCY_KEY_HEADER in self._client.headers:
+                    request = self._client.build_request(method, url, **request_kwargs)
+                    request.headers.pop(IDEMPOTENCY_KEY_HEADER, None)
+                    response = self._client.send(request)
+                elif unsafe_to_retry:
+                    response = self._client.request(
+                        method, url, follow_redirects=False, **request_kwargs
+                    )
+                else:
+                    response = self._client.request(method, url, **request_kwargs)
             except httpx.RequestError as exc:
                 # A paid request may have reached the server before the response
                 # was lost; the backend treats these GETs as non-idempotent and a
@@ -3890,6 +3989,7 @@ class BisibilityClient:
                 response.status_code in RETRYABLE_STATUS_CODES
                 and response.status_code not in accepted_status_codes
                 and retries_left
+                and not _is_nonretryable_503(response)
             ):
                 retry_after = _retry_after_seconds(response.headers)
                 response.close()
@@ -3953,21 +4053,19 @@ class BisibilityClient:
         url: str,
     ) -> BisibilityApiError:
         body = response.text
-        content_type = response.headers.get("Content-Type", "")
-        parsed: Any | None = None
-        if body and "json" in content_type:
-            try:
-                parsed = response.json()
-            except JSONDecodeError:
-                parsed = None
-
-        problem = _problem_from_json(parsed)
+        problem = _response_problem(response)
         message = (
             problem.detail
             if problem is not None and problem.detail
             else body or f"Bisibility API request failed with status {response.status_code}."
         )
-        return BisibilityApiError(
+        error_type: type[BisibilityApiError] = BisibilityApiError
+        if problem is not None:
+            if response.status_code == 428 and problem.code == "schedule_review_required":
+                error_type = BisibilityScheduleReviewRequiredError
+            elif response.status_code == 409 and problem.code in get_args(ScheduleConflictCode):
+                error_type = BisibilityScheduleConflictError
+        return error_type(
             message,
             body=body,
             headers=response.headers,
@@ -3976,6 +4074,185 @@ class BisibilityClient:
             status=response.status_code,
             url=url,
         )
+
+
+class _SchedulesResource:
+    def __init__(self, client: BisibilityClient) -> None:
+        self._client = client
+
+    def list(
+        self,
+        project_id: str,
+        options: ListSchedulesOptions | Mapping[str, Any] | None = None,
+        request_options: RequestOptionsLike = None,
+    ) -> SchedulePage:
+        """List project schedules. Omit state to include active and paused schedules."""
+        filters = _dump_options(options, ListSchedulesOptions)
+        return self._client._request(
+            "GET",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/schedules",
+            query={key: filters.get(key) for key in ("kind", "state", "cursor", "limit")},
+            response_model=SchedulePage,
+            request_options=request_options,
+        )
+
+    def get(
+        self, project_id: str, schedule_id: str, request_options: RequestOptionsLike = None
+    ) -> Schedule:
+        """Read a rank, AI, local-monitor, or data-sync schedule."""
+        schedule_id = _SCHEDULE_ID.validate_python(schedule_id)
+        return self._client._request(
+            "GET",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/schedules/{schedule_id}",
+            response_model=Schedule,
+            request_options=request_options,
+        )
+
+    def preview(
+        self,
+        project_id: str,
+        input: PreviewScheduleInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> ScheduleChangePreview:
+        """Preview the costs and review requirements for a schedule change."""
+        return self._client._request(
+            "POST",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/schedules/preview",
+            body=_SCHEDULE_PREVIEW.validate_python(input),
+            response_model=ScheduleChangePreview,
+            request_options=request_options,
+            suppress_idempotency_key=True,
+        )
+
+    def create(
+        self,
+        project_id: str,
+        input: CreateScheduleInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> Schedule:
+        """Create a rank or AI schedule, including the review when required."""
+        return self._client._request(
+            "POST",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/schedules",
+            body=_SCHEDULE_CREATE.validate_python(input),
+            response_model=Schedule,
+            request_options=request_options,
+        )
+
+    def update(
+        self,
+        project_id: str,
+        schedule_id: str,
+        input: UpdateScheduleInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> Schedule:
+        """Update schedule properties, membership, or state."""
+        schedule_id = _SCHEDULE_ID.validate_python(schedule_id)
+        return self._client._request(
+            "PATCH",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/schedules/{schedule_id}",
+            body=_SCHEDULE_UPDATE.validate_python(input),
+            response_model=Schedule,
+            request_options=request_options,
+        )
+
+
+class _ModelPlaygroundCatalogResource:
+    def __init__(self, client: BisibilityClient) -> None:
+        self._client = client
+
+    def get(
+        self,
+        project_id: str,
+        query: ModelPlaygroundCatalogQuery | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> DataResponse[ModelPlaygroundCatalog]:
+        """Read the catalog for a project-owned provider connection."""
+        return self._client._request(
+            "GET",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/model-playground/catalog",
+            query=_dump_body(query, ModelPlaygroundCatalogQuery),
+            response_model=DataResponse[ModelPlaygroundCatalog],
+            request_options=request_options,
+        )
+
+
+class _ModelPlaygroundRunsResource:
+    def __init__(self, client: BisibilityClient) -> None:
+        self._client = client
+
+    def estimate(
+        self,
+        project_id: str,
+        input: ModelPlaygroundPreviewInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> DataResponse[ModelPlaygroundEstimate]:
+        """Get a free, non-binding estimate with read scope."""
+        return self._client._request(
+            "POST",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/model-playground/runs/estimate",
+            body=_dump_body(input, ModelPlaygroundPreviewInput),
+            response_model=DataResponse[ModelPlaygroundEstimate],
+            request_options=request_options,
+            suppress_idempotency_key=True,
+        )
+
+    def preview(
+        self,
+        project_id: str,
+        input: ModelPlaygroundPreviewInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> DataResponse[ModelPlaygroundPreview]:
+        """Get a binding quote with write scope, without dispatching model work."""
+        return self._client._request(
+            "POST",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/model-playground/runs/preview",
+            body=_dump_body(input, ModelPlaygroundPreviewInput),
+            response_model=DataResponse[ModelPlaygroundPreview],
+            request_options=request_options,
+            suppress_idempotency_key=True,
+        )
+
+    def create(
+        self,
+        project_id: str,
+        input: ModelPlaygroundCreateInput | Mapping[str, Any],
+        request_options: RequestOptionsLike = None,
+    ) -> DataResponse[ModelPlaygroundAdmission]:
+        """Submit a paid run exactly once with a caller-chosen idempotency key."""
+        options = _coerce_request_options(request_options)
+        key = options.idempotency_key
+        if not isinstance(key, str) or not 1 <= len(key.strip()) <= 200:
+            raise BisibilityConfigurationError(
+                "Model Playground create requires an idempotency_key of 1 to 200 characters."
+            )
+        return self._client._request(
+            "POST",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/model-playground/runs",
+            body=_dump_body(input, ModelPlaygroundCreateInput),
+            response_model=DataResponse[ModelPlaygroundAdmission],
+            request_options=replace(options, idempotency_key=key.strip()),
+            unsafe_to_retry=True,
+        )
+
+    def get(
+        self, project_id: str, run_id: str, request_options: RequestOptionsLike = None
+    ) -> DataResponse[ModelPlaygroundRun]:
+        """Read retained run state and results by UUID."""
+        if not isinstance(run_id, str) or not re.fullmatch(_RUN_UUID_PATTERN, run_id):
+            raise BisibilityConfigurationError("Model Playground run ID must be a UUID.")
+        return self._client._request(
+            "GET",
+            f"/projects/{_encoded_path_segment(project_id, 'prj')}/model-playground/runs/{run_id}",
+            response_model=_model_playground_run_adapter(project_id, run_id),
+            request_options=request_options,
+        )
+
+
+class _ModelPlaygroundResource:
+    def __init__(self, client: BisibilityClient) -> None:
+        self.catalog = _ModelPlaygroundCatalogResource(client)
+        self.runs = _ModelPlaygroundRunsResource(client)
 
 
 def create_bisibility_client(

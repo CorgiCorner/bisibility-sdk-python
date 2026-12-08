@@ -14,6 +14,7 @@ from pydantic import Field
 
 PublicIdPrefix: TypeAlias = Literal[
     "agr",
+    "ais",
     "al",
     "alr",
     "audit",
@@ -21,6 +22,7 @@ PublicIdPrefix: TypeAlias = Literal[
     "cmp",
     "conn",
     "dpt",
+    "dsy",
     "dwh",
     "ferry",
     "imp",
@@ -35,6 +37,7 @@ PublicIdPrefix: TypeAlias = Literal[
     "pat",
     "prj",
     "rcr",
+    "sch",
     "sid",
     "sig",
     "svkw",
@@ -47,6 +50,7 @@ PublicIdPrefix: TypeAlias = Literal[
 PUBLIC_ID_PREFIXES: frozenset[PublicIdPrefix] = frozenset(
     {
         "agr",
+        "ais",
         "al",
         "alr",
         "audit",
@@ -54,6 +58,7 @@ PUBLIC_ID_PREFIXES: frozenset[PublicIdPrefix] = frozenset(
         "cmp",
         "conn",
         "dpt",
+        "dsy",
         "dwh",
         "ferry",
         "imp",
@@ -68,6 +73,7 @@ PUBLIC_ID_PREFIXES: frozenset[PublicIdPrefix] = frozenset(
         "pat",
         "prj",
         "rcr",
+        "sch",
         "sid",
         "sig",
         "svkw",
@@ -128,3 +134,8 @@ LocalMonitorRunId: TypeAlias = Annotated[str, Field(pattern=public_id_pattern("l
 LocalMeasurementTargetId: TypeAlias = Annotated[str, Field(pattern=public_id_pattern("lmt"))]
 
 DevicePushTokenId: TypeAlias = Annotated[str, Field(pattern=public_id_pattern("dpt"))]
+
+RankScheduleId: TypeAlias = Annotated[str, Field(pattern=public_id_pattern("sch"))]
+ScheduleId: TypeAlias = Annotated[
+    str, Field(pattern=rf"^(?:sch|ais|lmn|dsy)_{PUBLIC_ID_SUFFIX_PATTERN}$")
+]

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.21.0 - 2026-12-08
+
+- Add project schedule listing, reads, previews, creation, updates, keyword assignment, and typed schedule review errors.
+- Deprecate legacy keyword schedule inputs and Prompt Tracker schedule methods while preserving existing calls.
+- Add Model Playground catalog, estimates, quotes, paid run creation, and retained result reads. Paid creation requires a caller-supplied idempotency key and sends one attempt.
+- Honor non-retryable 503 problems in both clients.
+
 ## 0.20.0 - 2026-11-11
 
 - Add AI Overview filters and report views to saved-view definitions, and support PageSpeed provider operations.

@@ -28,8 +28,13 @@ from .client import (
     _dump_jsonable,
     _dump_options,
     _encoded_path_segment,
+    _is_nonretryable_503,
+    _ModelPlaygroundCatalogResource,
+    _ModelPlaygroundResource,
+    _ModelPlaygroundRunsResource,
     _normalize_base_url,
     _retry_after_seconds,
+    _SchedulesResource,
     _UnsetTimeout,
 )
 from .defaults_review import ProjectDefaultsPreview, assert_defaults_support, validate_preview_scope
@@ -83,6 +88,34 @@ def _asyncify(method: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     return wrapped
 
 
+class _AsyncSchedulesResource(_SchedulesResource):
+    list = _asyncify(_SchedulesResource.list)  # type: ignore[assignment]
+    get = _asyncify(_SchedulesResource.get)  # type: ignore[assignment]
+    preview = _asyncify(_SchedulesResource.preview)  # type: ignore[assignment]
+    create = _asyncify(_SchedulesResource.create)  # type: ignore[assignment]
+    update = _asyncify(_SchedulesResource.update)  # type: ignore[assignment]
+
+
+class _AsyncModelPlaygroundCatalogResource(_ModelPlaygroundCatalogResource):
+    get = _asyncify(_ModelPlaygroundCatalogResource.get)  # type: ignore[assignment]
+
+
+class _AsyncModelPlaygroundRunsResource(_ModelPlaygroundRunsResource):
+    estimate = _asyncify(_ModelPlaygroundRunsResource.estimate)  # type: ignore[assignment]
+    preview = _asyncify(_ModelPlaygroundRunsResource.preview)  # type: ignore[assignment]
+    create = _asyncify(_ModelPlaygroundRunsResource.create)  # type: ignore[assignment]
+    get = _asyncify(_ModelPlaygroundRunsResource.get)  # type: ignore[assignment]
+
+
+class _AsyncModelPlaygroundResource(_ModelPlaygroundResource):
+    catalog: _AsyncModelPlaygroundCatalogResource
+    runs: _AsyncModelPlaygroundRunsResource
+
+    def __init__(self, client: AsyncBisibilityClient) -> None:
+        self.catalog = _AsyncModelPlaygroundCatalogResource(client)
+        self.runs = _AsyncModelPlaygroundRunsResource(client)
+
+
 class AsyncBisibilityClient(BisibilityClient):
     """Asynchronous Bisibility API client with full sync-client operation parity.
 
@@ -90,6 +123,9 @@ class AsyncBisibilityClient(BisibilityClient):
     non-blocking. Use ``async with`` or call ``await client.aclose()`` when the
     client owns its underlying ``httpx.AsyncClient``.
     """
+
+    schedules: _AsyncSchedulesResource
+    model_playground: _AsyncModelPlaygroundResource
 
     get_domain_verification = _asyncify(BisibilityClient.get_domain_verification)  # type: ignore[assignment]
     issue_domain_verification = _asyncify(BisibilityClient.issue_domain_verification)  # type: ignore[assignment]
@@ -137,6 +173,8 @@ class AsyncBisibilityClient(BisibilityClient):
             timeout=timeout,
             transport=transport,
         )
+        self.schedules = _AsyncSchedulesResource(self)
+        self.model_playground = _AsyncModelPlaygroundResource(self)
 
     async def close(self) -> None:  # type: ignore[override]
         await self.aclose()
@@ -330,6 +368,7 @@ class AsyncBisibilityClient(BisibilityClient):
     )
     delete_keyword = _asyncify(BisibilityClient.delete_keyword)  # type: ignore[assignment]
     bulk_update_keywords = _asyncify(BisibilityClient.bulk_update_keywords)  # type: ignore[assignment]
+    set_keyword_schedule = _asyncify(BisibilityClient.set_keyword_schedule)  # type: ignore[assignment]
     list_rank_checks = _asyncify(BisibilityClient.list_rank_checks)  # type: ignore[assignment]
     list_rank_check_runs = _asyncify(BisibilityClient.list_rank_check_runs)  # type: ignore[assignment]
     get_rank_check_run = _asyncify(BisibilityClient.get_rank_check_run)  # type: ignore[assignment]
@@ -696,6 +735,7 @@ class AsyncBisibilityClient(BisibilityClient):
         request_options: RequestOptionsLike = None,
         response_model: ResponseModel[T] | None = None,
         suppress_idempotency_key: bool = False,
+        unsafe_to_retry: bool = False,
     ) -> T:
         options = _coerce_request_options(request_options)
         url = self._build_url(path, query)
@@ -739,6 +779,8 @@ class AsyncBisibilityClient(BisibilityClient):
             request_kwargs,
             accepted_status_codes=accepted_status_codes,
             paid=paid,
+            suppress_idempotency_key=suppress_idempotency_key,
+            unsafe_to_retry=unsafe_to_retry,
         )
         if (
             response.status_code < 200 or response.status_code >= 300
@@ -756,16 +798,28 @@ class AsyncBisibilityClient(BisibilityClient):
         *,
         accepted_status_codes: frozenset[int] = frozenset(),
         paid: bool = False,
+        suppress_idempotency_key: bool = False,
+        unsafe_to_retry: bool = False,
     ) -> httpx.Response:
         headers: Mapping[str, str] = request_kwargs.get("headers") or {}
-        retryable = method.upper() in IDEMPOTENT_METHODS or any(
-            name.lower() == IDEMPOTENCY_KEY_HEADER.lower() for name in headers
+        retryable = not unsafe_to_retry and (
+            method.upper() in IDEMPOTENT_METHODS
+            or any(name.lower() == IDEMPOTENCY_KEY_HEADER.lower() for name in headers)
         )
         client = cast(httpx.AsyncClient, self._client)
         for attempt in range(self.max_retries + 1):
             retries_left = retryable and attempt < self.max_retries
             try:
-                response = await client.request(method, url, **request_kwargs)
+                if suppress_idempotency_key and IDEMPOTENCY_KEY_HEADER in client.headers:
+                    request = client.build_request(method, url, **request_kwargs)
+                    request.headers.pop(IDEMPOTENCY_KEY_HEADER, None)
+                    response = await client.send(request)
+                elif unsafe_to_retry:
+                    response = await client.request(
+                        method, url, follow_redirects=False, **request_kwargs
+                    )
+                else:
+                    response = await client.request(method, url, **request_kwargs)
             except httpx.RequestError as exc:
                 # A paid request may have reached the server before the response
                 # was lost; the backend treats these GETs as non-idempotent and a
@@ -784,6 +838,7 @@ class AsyncBisibilityClient(BisibilityClient):
                 response.status_code in RETRYABLE_STATUS_CODES
                 and response.status_code not in accepted_status_codes
                 and retries_left
+                and not _is_nonretryable_503(response)
             ):
                 retry_after = _retry_after_seconds(response.headers)
                 await response.aclose()

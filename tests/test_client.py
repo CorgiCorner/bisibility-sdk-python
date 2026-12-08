@@ -1030,6 +1030,7 @@ def test_searches_canonical_locations() -> None:
 def test_public_id_registry_and_shape_are_fixed() -> None:
     assert PUBLIC_ID_PREFIXES == {
         "agr",
+        "ais",
         "al",
         "alr",
         "audit",
@@ -1037,6 +1038,7 @@ def test_public_id_registry_and_shape_are_fixed() -> None:
         "cmp",
         "conn",
         "dpt",
+        "dsy",
         "dwh",
         "ferry",
         "imp",
@@ -1051,6 +1053,7 @@ def test_public_id_registry_and_shape_are_fixed() -> None:
         "pat",
         "prj",
         "rcr",
+        "sch",
         "sid",
         "sig",
         "svkw",
@@ -1361,6 +1364,9 @@ def test_project_defaults_and_keyword_schedule_models_match_openapi_field_sets()
         "jitter_minutes",
         "last_checked_at",
         "next_check_at",
+        "schedule_id",
+        "schedule_state",
+        "source",
         "timezone",
     }
     assert set(KeywordScheduleInput.model_fields) == {
@@ -1391,8 +1397,8 @@ def test_sends_bearer_auth_and_default_headers_on_protected_requests() -> None:
     assert request.headers["Authorization"] == f"Bearer {API_KEY}"
     assert request.headers["X-Client"] == "sdk-test"
     assert request.headers["X-Request"] == "request"
-    assert request.headers["User-Agent"] == "bisibility-sdk-python/0.20.0"
-    assert request.headers["X-Bisibility-Client"] == "bisibility-sdk-python/0.20.0"
+    assert request.headers["User-Agent"] == "bisibility-sdk-python/0.21.0"
+    assert request.headers["X-Bisibility-Client"] == "bisibility-sdk-python/0.21.0"
     assert request.headers["X-Bisibility-Source"] == "sdk"
     assert request.extensions["timeout"] == {
         "connect": 30.0,
@@ -1410,7 +1416,7 @@ def test_preserves_user_agent_and_allows_disabling_timeout() -> None:
 
     request = queue.requests[-1]
     assert request.headers["User-Agent"] == "my-app/1.0"
-    assert request.headers["X-Bisibility-Client"] == "bisibility-sdk-python/0.20.0"
+    assert request.headers["X-Bisibility-Client"] == "bisibility-sdk-python/0.21.0"
     assert request.headers["X-Bisibility-Source"] == "cli"
     assert request.extensions["timeout"] == {
         "connect": None,

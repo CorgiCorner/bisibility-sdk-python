@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Literal, TypeAlias, cast
 
 import httpx
 
@@ -73,6 +73,10 @@ class BisibilityApiError(BisibilityError):
         self.url = url
 
     @property
+    def code(self) -> str | None:
+        return self.problem.code if self.problem is not None else None
+
+    @property
     def is_rate_limit(self) -> bool:
         return self.status == 429
 
@@ -98,6 +102,27 @@ class BisibilityApiError(BisibilityError):
         if seconds < 0:
             return None
         return min(seconds, 60.0)
+
+
+ScheduleConflictCode: TypeAlias = Literal[
+    "schedule_review_stale", "data_sync_connection_required", "schedule_local_conflict"
+]
+
+
+class BisibilityScheduleReviewRequiredError(BisibilityApiError):
+    """The requested schedule change requires a review submission."""
+
+    @property
+    def code(self) -> Literal["schedule_review_required"]:
+        return "schedule_review_required"
+
+
+class BisibilityScheduleConflictError(BisibilityApiError):
+    """The requested schedule change conflicts with current project state."""
+
+    @property
+    def code(self) -> ScheduleConflictCode:
+        return cast(ScheduleConflictCode, super().code)
 
 
 class BisibilityConfigurationError(BisibilityError):

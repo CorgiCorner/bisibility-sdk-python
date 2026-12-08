@@ -8,7 +8,7 @@
 > [API reference](https://bisibility.com/docs/api/overview) ·
 > [Roadmap](https://bisibility.com/roadmap)
 >
-> SDK version: **0.20.0**. Published versions are listed on [PyPI](https://pypi.org/project/bisibility/).
+> SDK version: **0.21.0**. Published versions are listed on [PyPI](https://pypi.org/project/bisibility/).
 
 Python SDK for the Bisibility REST API.
 
@@ -155,6 +155,8 @@ requests that are safe to replay are retried: idempotent
 the server sends a `Retry-After` header in seconds or HTTP-date form, the client
 waits that long (capped at 60 seconds); otherwise it uses capped exponential
 backoff (0.5s, 1s, 2s, ... up to 8s). Set `max_retries=0` to disable retries.
+A 503 problem with `details.retryable` set to JSON `false` returns immediately.
+Model Playground paid run creation sends a single attempt with the caller's key.
 
 ```python
 bisibility = BisibilityClient(api_key="bsb_key_live_...", max_retries=3)
@@ -181,7 +183,12 @@ bisibility.create_api_key(
   their stored value when omitted.
 - API keys: `list_api_keys`, `create_api_key`, `revoke_api_key`
 - Keywords: `list_keywords`, `create_keywords`, `add_keywords`, `get_keyword`,
-  `update_keyword`, `set_keyword_target_url`, `delete_keyword`, `bulk_update_keywords`
+  `update_keyword`, `set_keyword_target_url`, `delete_keyword`, `bulk_update_keywords`,
+  `set_keyword_schedule`
+- Schedules: `schedules.list`, `schedules.get`, `schedules.preview`, `schedules.create`,
+  `schedules.update`
+- Model Playground: `model_playground.catalog.get`, `model_playground.runs.estimate`,
+  `model_playground.runs.preview`, `model_playground.runs.create`, `model_playground.runs.get`
 - Keyword research: `research_keywords` for one seed and `get_keyword_metrics` for
   batches of up to 700 keywords. Both require API write scope because a cache miss can
   spend provider budget. Pass `estimate_only=True` for a free cache-aware dry run and
@@ -526,7 +533,7 @@ Plain dictionaries are supported for request bodies, and pydantic input models a
 available when you want validation and editor completion.
 
 ```python
-from bisibility import CreateKeywordInput, CreateKeywordsBatch, KeywordScheduleInput
+from bisibility import CreateKeywordInput, CreateKeywordsBatch
 
 created = bisibility.create_keywords(
     project_id,
@@ -536,10 +543,7 @@ created = bisibility.create_keywords(
                 keyword="rank tracker",
                 target_url="https://example.com/rank-tracker",
                 tags=["api"],
-                schedule=KeywordScheduleInput(
-                    frequency="daily",
-                    cron_expression=None,
-                ),
+                schedule_id=None,  # Manual. Use a rank schedule ID for recurring checks.
             )
         ]
     ),
@@ -630,7 +634,8 @@ Both methods are also available on `AsyncBisibilityClient` using `await`.
 ## Errors
 
 Non-2xx API responses raise `BisibilityApiError`. The RFC problem details body is
-available on `error.problem` when the server returns one.
+available on `error.problem` when the server returns one. Its machine-readable
+code is available as `error.code`.
 
 ```python
 from bisibility import BisibilityApiError
@@ -661,10 +666,59 @@ client.update_provider_budgets(project_id, "dataforseo", {"own": {"app": None}, 
 
 The same methods are available with `await` on `AsyncBisibilityClient`.
 
+## Project schedules
+
+Both clients provide the same schedule and Model Playground resources.
+
+| Method | Purpose |
+| --- | --- |
+| `schedules.list(project_id, options)` | Filter by kind or state and continue with `page.meta.next_cursor`. |
+| `schedules.get(project_id, schedule_id)` | Read a schedule by its public `sch_`, `ais_`, `lmn_`, or `dsy_` ID. |
+| `schedules.preview(project_id, input)` | Review a proposed change and its estimated costs. |
+| `schedules.create(project_id, input)` | Create a rank or AI schedule. |
+| `schedules.update(project_id, schedule_id, input)` | Update schedule properties, membership, or state. |
+| `set_keyword_schedule(input)` | Use a rank schedule ID or `None` to move the keywords to Manual. |
+
+If preview requires approval, submit its `preview_token`, `expected_revision`, and
+`window_start` as `review` with the write. A
+`BisibilityScheduleReviewRequiredError` has status 428 and code
+`schedule_review_required`. A `BisibilityScheduleConflictError` has status 409
+and code `schedule_review_stale`, `data_sync_connection_required`, or
+`schedule_local_conflict`. Both inherit from `BisibilityApiError` and expose the
+server problem. Preview omits the idempotency key. With a personal access token,
+select the project for `set_keyword_schedule` using the client's `project_id`
+or a per-request `X-Bisibility-Project` header.
+
+Use `schedule_id` when adding or updating keywords. The legacy `schedule` and
+`frequency` inputs and bulk operation `set_frequency` are deprecated. Read
+membership from `keyword.schedule.schedule_id` and `keyword.schedule.schedule_state`
+when the response includes a schedule.
+
+## Model Playground
+
+| Method | Purpose |
+| --- | --- |
+| `model_playground.catalog.get(project_id, query)` | Read supported models for a project-owned provider connection. |
+| `model_playground.runs.estimate(project_id, draft)` | Get a free, non-binding estimate. |
+| `model_playground.runs.preview(project_id, draft)` | Create a binding quote without dispatching model work. |
+| `model_playground.runs.create(project_id, input, request_options)` | Submit a paid run using an explicit replay key. |
+| `model_playground.runs.get(project_id, run_id)` | Read state and retained results by run UUID. |
+
+Estimate and preview take a `ModelPlaygroundPreviewInput` and omit replay keys.
+For a paid run, pass the reviewed quote ID and consent in `ModelPlaygroundCreateInput`
+and a caller-chosen `RequestOptions(idempotency_key=...)` for that exact payload.
+All five methods return an envelope with a typed `data` value. The
+`runs.create` response can be `admitted`, `confirmation_required`, or
+`not_dispatched`. When admitted, read the result with the returned `run_id`.
+Money fields keep decimal strings and preserve unknown amounts as `None`.
+
 ## Prompt Tracker
 
-Prompt Tracker methods manage project topics, immutable prompt revisions, disabled-by-default
-schedules, runs, samples, history, comparable trends, and evidence exports. Editable prompt
+Prompt Tracker methods manage project topics, immutable prompt revisions, runs,
+samples, history, comparable trends, and evidence exports. The four legacy
+Prompt Tracker schedule methods are deprecated. List with `schedules.list` and
+`kind="ai"`, create with `schedules.create` and `kind="ai"`, and use
+`schedules.update` to edit or set `state="archived"`. Editable prompt
 suggestions are Prompt Research. Tracking resource IDs use `ait_`, `aip_`, `apr_`,
 `ais_`, `air_`, and `asm_`.
 Preview before launching paid work, pass the preview credential/budget/consent revisions, and
